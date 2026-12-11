@@ -13,16 +13,17 @@ Chaque requête :
   resultat_eleve, confiance_lecture
 Opérations : solve, diff, integrate, factor, expand, simplify, limit, equals, evaluate
 """
+import ast
 import hmac
 import json
 import multiprocessing as mp
 import os
 import re
-from typing import Any, Optional
+from typing import Any
 
 import sympy as sp
-from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI, Header, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from sympy.parsing.sympy_parser import (
     convert_xor,
     implicit_multiplication_application,
@@ -301,11 +302,6 @@ def run_with_timeout(req: dict) -> dict:
 # --------------------------------------------------------------------------
 # API
 # --------------------------------------------------------------------------
-class Payload(BaseModel):
-    requetes: Optional[list[dict]] = None
-    requetes_json: Optional[str] = None
-
-
 VERDICT_FR = {
     "correct": "réponse de l'élève CORRECTE",
     "incorrect": "réponse de l'élève INCORRECTE",
@@ -314,27 +310,43 @@ VERDICT_FR = {
     "pas_de_reponse_eleve": "",
 }
 
-
-@app.get("/health")
-def health():
-    return {"ok": True}
+MAX_BODY = 200_000
 
 
-@app.post("/verify")
-def verify(payload: Payload, x_api_key: str = Header(default="")):
-    if not API_KEY or not hmac.compare_digest(x_api_key, API_KEY):
-        raise HTTPException(status_code=401, detail="Clé API invalide")
+def _load_any(text: str):
+    """Lit du JSON, ou à défaut un littéral Python (guillemets simples)."""
+    text = text.strip().lstrip("\ufeff")
+    try:
+        return json.loads(text)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return ast.literal_eval(text)
+    except Exception:  # noqa: BLE001
+        return None
 
-    reqs = payload.requetes
-    if reqs is None and payload.requetes_json:
-        try:
-            reqs = json.loads(payload.requetes_json)
-        except Exception:
-            raise HTTPException(status_code=422, detail="requetes_json invalide")
-    if not isinstance(reqs, list):
-        reqs = []
-    reqs = [r for r in reqs if isinstance(r, dict)][:MAX_REQUETES]
 
+def extract_requetes(raw: bytes):
+    """Accepte un tableau, {"requetes": ...}, {"requetes_json": "..."} et les
+    corps encodés deux fois. Renvoie une liste de dict, ou None si illisible."""
+    data: Any = _load_any(raw.decode("utf-8", errors="replace"))
+    for _ in range(6):
+        if isinstance(data, str):
+            data = _load_any(data)
+        elif isinstance(data, dict) and "requetes" in data:
+            data = data["requetes"]
+        elif isinstance(data, dict) and "requetes_json" in data:
+            data = data["requetes_json"]
+        else:
+            break
+    if isinstance(data, dict):
+        data = [data]
+    if isinstance(data, list):
+        return [r for r in data if isinstance(r, dict)][:MAX_REQUETES]
+    return None
+
+
+def process(reqs: list) -> dict:
     resultats = []
     lignes = []
     for r in reqs:
@@ -361,3 +373,28 @@ def verify(payload: Payload, x_api_key: str = Header(default="")):
         else "Aucun calcul à vérifier."
     )
     return {"resultats": resultats, "resultats_certifies": markdown}
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.post("/verify")
+async def verify(request: Request, x_api_key: str = Header(default="")):
+    if not API_KEY or not hmac.compare_digest(x_api_key, API_KEY):
+        raise HTTPException(status_code=401, detail="Clé API invalide")
+
+    raw = (await request.body())[:MAX_BODY]
+    reqs = extract_requetes(raw)
+    if reqs is None:
+        debut = raw[:120].decode("utf-8", errors="replace")
+        return {
+            "resultats": [],
+            "resultats_certifies": (
+                "Calculs non vérifiés (requête illisible). "
+                f"Content-Type reçu : {request.headers.get('content-type', '?')}. "
+                f"Début du corps reçu : {debut}"
+            ),
+        }
+    return await run_in_threadpool(process, reqs)
